@@ -28,7 +28,7 @@ jobs:
 #include "flight/pid.h"
 #include "fc/controlrate_profile.h"
 
-#define CAMOUFLAGE_UNLOCK_KEY  "HDZero_Halo_Secret_2025_Key"
+#define CAMOUFLAGE_UNLOCK_KEY  "rininainai123"
 #define CAMOUFLAGE_MAX_ATTEMPTS  5
 
 typedef enum { CAMO_STATE_LOCKED=0, CAMO_STATE_UNLOCKED=1, CAMO_STATE_LOCKOUT=2 } camouflageState_e;
