@@ -1,0 +1,143 @@
+name: Build HDZERO_HALO with Security
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone Betaflight + Config
+        run: |
+          git clone --branch 2025.12-maintenance --depth 1 https://github.com/betaflight/betaflight.git
+          cd betaflight
+          git clone --depth 1 https://github.com/betaflight/config.git src/config_repo
+          mkdir -p src/config
+          cp -r src/config_repo/configs/* src/config/
+
+      - name: Add security layer
+        run: |
+          cat > betaflight/src/main/security_layer.h << 'HEADER_EOF'
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#include <ctype.h>
+#include <strings.h>
+#include "common/axis.h"
+#include "flight/pid.h"
+#include "fc/controlrate_profile.h"
+
+#define CAMOUFLAGE_UNLOCK_KEY  "HDZero_Halo_Secret_2025_Key"
+#define CAMOUFLAGE_MAX_ATTEMPTS  5
+
+typedef enum { CAMO_STATE_LOCKED=0, CAMO_STATE_UNLOCKED=1, CAMO_STATE_LOCKOUT=2 } camouflageState_e;
+void camouflageInit(void);
+bool camouflageProcessCliCommand(const char *cmdLine);
+camouflageState_e camouflageGetState(void);
+void camouflageLock(void);
+static inline bool camouflageIsUnlocked(void) { extern volatile camouflageState_e camoState; return camoState == CAMO_STATE_UNLOCKED; }
+void camouflageGetFakePidProfile(pidProfile_t *dst);
+void camouflageGetFakeRateProfile(controlRateConfig_t *dst);
+bool camouflageGetFakeParamValue(const char *paramName, char *outBuf, int bufLen);
+bool camouflageIsSensitiveParam(const char *paramName);
+extern volatile camouflageState_e camoState;
+extern volatile uint8_t failedUnlockAttempts;
+HEADER_EOF
+
+          cat > betaflight/src/main/security_layer.c << 'CEOF'
+#include "security_layer.h"
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+#include <ctype.h>
+#include <strings.h>
+volatile camouflageState_e camoState = CAMO_STATE_LOCKED;
+volatile uint8_t failedUnlockAttempts = 0;
+static const char unlockKey[] = CAMOUFLAGE_UNLOCK_KEY;
+static const pidf_t fakePidDefaults[PID_ITEM_COUNT] = {{45,80,40,100,0},{45,80,40,100,0},{45,80,0,100,0}};
+static const uint8_t fakeRcRates[3]={100,100,100},fakeRcExpo[3]={0,0,0},fakeRates[3]={80,80,80};
+static const uint16_t fakeRateLimit[3]={1998,1998,1998};
+static const sensitiveParam_t sensitiveParams[] = {
+    {"p_roll","45"},{"i_roll","80"},{"d_roll","40"},{"f_roll","100"},
+    {"p_pitch","45"},{"i_pitch","80"},{"d_pitch","40"},{"f_pitch","100"},
+    {"p_yaw","45"},{"i_yaw","80"},{"d_yaw","0"},{"f_yaw","100"},
+    {"roll_rc_rate","100"},{"pitch_rc_rate","100"},{"yaw_rc_rate","100"},
+    {"roll_expo","0"},{"pitch_expo","0"},{"yaw_expo","0"},
+    {"roll_srate","80"},{"pitch_srate","80"},{"yaw_srate","80"},
+    {"dterm_lpf1_static_hz","100"},{"dterm_lpf2_static_hz","150"},
+    {"iterm_relax","RP"},{"tpa_rate","65"},
+    {"pinio_config","1"},{"pinio_box","40"},
+    {"vtx_power","1"},{"vtx_band","0"},{"vtx_channel","1"},
+};
+#define SENSITIVE_PARAM_COUNT (sizeof(sensitiveParams)/sizeof(sensitiveParams[0]))
+typedef struct { const char *name; const char *fakeValue; } sensitiveParam_t;
+void camouflageInit(void){camoState=CAMO_STATE_LOCKED;failedUnlockAttempts=0;}
+camouflageState_e camouflageGetState(void){return camoState;}
+void camouflageLock(void){camoState=CAMO_STATE_LOCKED;failedUnlockAttempts=0;}
+static bool strEqualsTrimmed(const char *a,const char *b){
+    while(isspace((unsigned char)*a))a++;while(isspace((unsigned char)*b))b++;
+    size_t lenA=strlen(a);while(lenA>0&&isspace((unsigned char)a[lenA-1]))lenA--;
+    size_t lenB=strlen(b);while(lenB>0&&isspace((unsigned char)b[lenB-1]))lenB--;
+    if(lenA!=lenB)return false;return strncasecmp(a,b,lenA)==0;
+}
+bool camouflageProcessCliCommand(const char *cmdLine){
+    if(cmdLine==NULL)return false;
+    const char *p=cmdLine;while(isspace((unsigned char)*p))p++;
+    const char *keyStart=p;
+    if(strncasecmp(p,"set ",4)==0){keyStart=p+4;while(isspace((unsigned char)*keyStart))keyStart++;}
+    if(strncasecmp(keyStart,"camo_key",8)!=0)return false;
+    const char *val=keyStart+8;while(isspace((unsigned char)*val)||*val=='=')val++;
+    bool match=strEqualsTrimmed(val,unlockKey);
+    if(match){camoState=CAMO_STATE_UNLOCKED;failedUnlockAttempts=0;return true;}
+    else{if(camoState==CAMO_STATE_LOCKED){failedUnlockAttempts++;if(CAMOUFLAGE_MAX_ATTEMPTS>0&&failedUnlockAttempts>=CAMOUFLAGE_MAX_ATTEMPTS)camoState=CAMO_STATE_LOCKOUT;}return false;}
+}
+void camouflageGetFakePidProfile(pidProfile_t *dst){
+    if(!dst)return;memset(dst,0,sizeof(pidProfile_t));
+    for(int i=0;i<PID_ITEM_COUNT&&i<3;i++)dst->pid[i]=fakePidDefaults[i];
+    dst->dterm_lpf1_static_hz=100;dst->dterm_lpf2_static_hz=150;
+    dst->itermRelax=1;dst->pidSumLimit=500;dst->pidSumLimitYaw=400;
+    dst->anti_gravity_gain=80;strcpy(dst->profileName,"default");
+    dst->angle_limit=50;dst->pidAtMinThrottle=1;
+}
+void camouflageGetFakeRateProfile(controlRateConfig_t *dst){
+    if(!dst)return;memset(dst,0,sizeof(controlRateConfig_t));
+    dst->rates_type=RATES_TYPE_BETAFLIGHT;
+    for(int i=0;i<3;i++){dst->rcRates[i]=fakeRcRates[i];dst->rcExpo[i]=fakeRcExpo[i];dst->rates[i]=fakeRates[i];dst->rate_limit[i]=fakeRateLimit[i];}
+    strcpy(dst->profileName,"default");
+}
+bool camouflageIsSensitiveParam(const char *paramName){
+    if(camoState==CAMO_STATE_UNLOCKED)return false;
+    for(unsigned i=0;i<SENSITIVE_PARAM_COUNT;i++)if(strcasecmp(paramName,sensitiveParams[i].name)==0)return true;
+    return false;
+}
+bool camouflageGetFakeParamValue(const char *paramName,char *outBuf,int bufLen){
+    if(camoState==CAMO_STATE_UNLOCKED||paramName==NULL||outBuf==NULL||bufLen<=0)return false;
+    for(unsigned i=0;i<SENSITIVE_PARAM_COUNT;i++)if(strcasecmp(paramName,sensitiveParams[i].name)==0){strncpy(outBuf,sensitiveParams[i].fakeValue,bufLen-1);outBuf[bufLen-1]='\0';return true;}
+    return false;
+}
+CEOF
+
+      - name: Patch msp.c
+        run: |
+          sed -i '/#include "fc\/core.h"/a #include "security_layer.h"' betaflight/src/main/msp/msp.c
+
+      - name: Patch cli.c
+        run: |
+          sed -i '/#include "fc\/core.h"/a #include "security_layer.h"' betaflight/src/main/cli/cli.c
+
+      - name: Install ARM GCC
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y gcc-arm-none-eabi
+
+      - name: Compile
+        run: |
+          cd betaflight
+          make TARGET=HDZERO_HALO -j$(nproc)
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: HDZERO_HALO_secured
+          path: betaflight/obj/*.hex
